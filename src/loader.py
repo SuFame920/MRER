@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python
+
 
 """
 Name: loader.py
@@ -6,19 +6,17 @@ Name: loader.py
 
 import os
 import json
-import glob
+import hashlib
 import re
 import torch
 from torch.utils.data import Dataset, DataLoader
 import transformers
-import logging
 import pickle as pkl
 from typing import Dict, Any, List, Tuple
-from dataclasses import dataclass 
+from dataclasses import dataclass
 from collections import Counter
 import numpy as np
 
-from src.layer import build_hgraph
 from src.tools import resolve_neutral_id
 
 CONVECPE_ID2LABEL = {
@@ -36,8 +34,7 @@ def natural_key(value: str) -> List[Any]:
 
 
 def infer_neutral_id(config):
-    """
-    璁粌鏁版嵁鍘熷鏍囩绌洪棿涓嬬殑 neutral id銆?    閲囩敤缁熶竴瑙勫垯锛欵CF -> 0锛孋onvECPE -> 2锛堟湭鐭ユ暟鎹泦鍥為€€鍒板巻鍙叉帹鏂級銆?    """
+    """Neutral class in the dataset annotation label space."""
     return int(resolve_neutral_id(config, model_label_space=False))
 
 
@@ -62,7 +59,6 @@ def sync_special_tokens(config, tokenizer):
     config["cls"] = cls
     config["sep"] = sep
     return config
-
 
 
 def build_mask(utterance_nums, speakers, local_window=1):
@@ -97,7 +93,6 @@ class SupervisedDataset(Dataset):
 
     def __init__(self, data, mode):
         super(SupervisedDataset, self).__init__()
-        logging.warning("Loading data...")
         self.data = data[mode]
         self.label_dict = data['label_dict']
         self.speaker_dict = data['speaker_dict']
@@ -118,8 +113,8 @@ class CollateFN:
 
     tokenizer: transformers.PreTrainedTokenizer
     config: Dict
-    video_map: Dict 
-    audio_map: Dict 
+    video_map: Dict
+    audio_map: Dict
     def __call__(self, instances) -> Dict[str, torch.Tensor]:
         keys, instances = list(zip(*instances))
         keys0 = list(keys[0]) if keys else []
@@ -130,65 +125,50 @@ class CollateFN:
         tokenized_utterances = [line[token_idx] for line in instances] if token_idx is not None else None
         emotions = [line[4] for line in instances]
         speakers = [line[3] for line in instances]
-        # Emotion task is fixed to multi-class; keep original emotion ids.
+
 
         utterance_nums = [len(line) for line in utterances]
-        # Unified naming: local relation uses local_window only.
-        local_window = getattr(
-            self.config,
-            "local_window",
-            self.config.get("local_window", 1),
-        )
-        try:
-            local_window = max(0, int(local_window))
-        except Exception:
-            local_window = 1
+
+        local_window = int(self.config['local_window'])
         gmasks, smasks, lmasks = build_mask(
             utterance_nums, speakers, local_window=local_window
         )
         IGNORE_INDEX = -100
-        # max_utterance = max(max(utterance_nums), 2)
+
         max_utterance = max(utterance_nums)
 
         emotions = [w + [IGNORE_INDEX] * (max_utterance - len(w)) for w in emotions]
-        res = []
-        max_length = self.config['max_length'] 
+        max_length = self.config['max_length']
         total_length = self.config['total_length']
-        # padd_utterance = [w + [''] * (max_utterance - len(w)) for w in utterances]
-        # for i in range(len(utterances)):
-            # batch_input = self.tokenizer.batch_encode_plus(padd_utterance[i], return_tensors="pt", pad_to_max_length=True, max_length=max_length)
-            # res.append(batch_input)
+
+
         pack_input = tokenized_utterances if tokenized_utterances is not None else utterances
         input_tokens, indices = pack(pack_input, max_length, total_length, self.tokenizer, self.config)
 
-        # Build attention masks from true (pre-padding) sequence lengths.
+
         token_lens = [len(w) for w in input_tokens]
         max_seq_len = max(token_lens)
         input_tokens = [w + [self.config.pad] * (max_seq_len - len(w)) for w in input_tokens]
 
         input_ids = [self.tokenizer.convert_tokens_to_ids(w) for w in input_tokens]
-        # input_ids = self.tokenizer.convert_tokens_to_ids(input_tokens)
+
         attention_mask = [
             [1] * cur_len + [0] * (max_seq_len - cur_len) for cur_len in token_lens
         ]
 
-        # input_ids = torch.stack([w['input_ids'] for w in res], dim=0)
-        # attention_mask = torch.stack([w['attention_mask'] for w in res], dim=0)
-        
-        # padding pairs
+
         pair_nums = [len(line) for line in pairs]
         max_pair = max(pair_nums)
         pairs = [w + [(IGNORE_INDEX, IGNORE_INDEX)] * (max_pair - len(w)) for w in pairs]
 
-        cuase_labels = [[0 for _ in range(max_utterance)] for _ in range(len(pairs))]
-        # emotion_binary = [[0 for _ in range(max_utterance)] for _ in range(len(pairs))]
+        cause_labels = [[0 for _ in range(max_utterance)] for _ in range(len(pairs))]
+
         for i in range(len(pairs)):
             for w, z in pairs[i]:
                 if z != IGNORE_INDEX:
-                    cuase_labels[i][z] = 1
-                # if w != IGNORE_INDEX:
-                    # emotion_binary[i][w] = 1
-        
+                    cause_labels[i][z] = 1
+
+
         speakers = [w + [0] * (max_utterance - len(w)) for w in speakers]
 
         video_features = []
@@ -196,29 +176,24 @@ class CollateFN:
             video_feature = np.stack([self.video_map[(doc_ids[i], j)] for j in range(1, utterance_nums[i] + 1)])
             video_features.append(video_feature)
         video_features = np.stack([np.concatenate([w, np.zeros((max_utterance - w.shape[0], w.shape[1]))], axis=0) for w in video_features])
-        # Clip A/V features to [-clip_limit, clip_limit] when enabled.
-        # If clip_limit <= 0, clipping is disabled and raw features are kept.
-        clip_limit = float(self.config.get("feature_clip_limit", 1.0))
-        if clip_limit > 0:
-            video_features = np.clip(video_features, -clip_limit, clip_limit)
+
+
 
         audio_features = []
         for i in range(len(doc_ids)):
             audio_feature = np.stack([self.audio_map[(doc_ids[i], j)]  for j in range(1, utterance_nums[i] + 1)])
             audio_features.append(audio_feature)
         audio_features = np.stack([np.concatenate([w, np.zeros((max_utterance - w.shape[0], w.shape[1]))], axis=0) for w in audio_features])
-        if clip_limit > 0:
-            audio_features = np.clip(audio_features, -clip_limit, clip_limit)
 
         batch = {
             'input_ids': torch.tensor(input_ids, dtype=torch.long).to(self.config['device']),
             'input_masks': torch.tensor(attention_mask, dtype=torch.long).to(self.config['device']),
-            'indices': indices, # 'indices': [(global_id, start, end), ...]
+            'indices': indices,
             'utterance_nums': torch.tensor(utterance_nums, dtype=torch.long).to(self.config['device']),
             'pairs': torch.tensor(pairs, dtype=torch.long).to(self.config['device']),
             'pair_nums': torch.tensor(pair_nums, dtype=torch.long).to(self.config['device']),
             'labels': torch.tensor(emotions, dtype=torch.long).to(self.config['device']),
-            'cause_labels': torch.tensor(cuase_labels, dtype=torch.long).to(self.config['device']),
+            'cause_labels': torch.tensor(cause_labels, dtype=torch.long).to(self.config['device']),
             'doc_ids': doc_ids,
             'speaker_ids': torch.tensor(speakers, dtype=torch.long).to(self.config['device']),
             'video_features': torch.tensor(video_features, dtype=torch.float).to(self.config['device']),
@@ -226,9 +201,8 @@ class CollateFN:
             'gmasks': gmasks.to(self.config['device']),
             'smasks': smasks.to(self.config['device']),
             'lmasks': lmasks.to(self.config['device']),
-            # Backward-compatible alias for legacy model paths.
-            'rmasks': lmasks.to(self.config['device']),
-            # 'hgraph': hgraphs,
+
+
         }
         return batch
 
@@ -245,26 +219,26 @@ def pack(dialogues, max_len, total_len, tokenizer, config):
                 tokens = tokenizer.tokenize(line)
             if len(tokens) > max_len:
                 tokens = tokens[:max_len]
-            # include [SEP] in length check to avoid exceeding BERT max length
+
             if len(cur_res) + len(tokens) + 1 > total_len:
                 res.append(cur_res)
                 cur_res = [config.cls]
-                # ensure single utterance fits within total_len (CLS + tokens + SEP)
+
                 if len(tokens) + 2 > total_len:
                     tokens = tokens[: max(0, total_len - 2)]
-            global_id = len(res) 
+            global_id = len(res)
             start = len(cur_res)
             cur_res += tokens + [config.sep]
             end = len(cur_res) - 1
             cur_indices.append((global_id, start, end))
         res.append(cur_res)
         indices.append(cur_indices)
-    # res = [tokenizer.convert_tokens_to_ids(w) for w in res]
-    # input_masks = [[1] * len(w) for w in res]
-    return res, indices 
+
+
+    return res, indices
 
 def read_data(path):
-    with open(path, 'r', encoding='utf-8') as f: #[MODIFY-2026骞?鏈?鏃?4鐐?7鍒哴缂栫爜淇敼
+    with open(path, 'r', encoding='utf-8') as f:
         data = f.read().splitlines()
 
     structured_data = []
@@ -422,11 +396,11 @@ def load_convecpe_splits(path: str) -> Dict[str, List[str]]:
         splits = json.load(f)
     if "train" not in splits or "dev" not in splits or "test" not in splits:
         raise ValueError("Splits file must contain train/dev/test keys.")
-    return {
-        "train": list(splits["train"]),
-        "dev": list(splits["dev"]),
-        "test": list(splits["test"]),
-    }
+    groups = {key: list(splits[key]) for key in ("train", "dev", "test")}
+    all_ids = [cid for ids in groups.values() for cid in ids]
+    if any(not ids for ids in groups.values()) or len(set(all_ids)) != len(all_ids):
+        raise ValueError("ConvECPE splits must be non-empty and contain no duplicate IDs.")
+    return groups
 
 
 def read_convecpe_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], np.ndarray], Dict[Tuple[str, int], np.ndarray]]:
@@ -466,12 +440,13 @@ def read_convecpe_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int],
     audio_map, audio_dim, audio_len = build_feature_map(data[7], conv_ids)
     video_map, video_dim, video_len = build_feature_map(data[8], conv_ids)
 
-    if audio_dim:
-        config["audio_dim"] = int(audio_dim)
-    if video_dim:
-        config["video_dim"] = int(video_dim)
+    validate_feature_dimension("ConvECPE audio", audio_dim, config["audio_dim"])
+    validate_feature_dimension("ConvECPE video", video_dim, config["video_dim"])
 
     splits = load_convecpe_splits(splits_path)
+    supplied_ids = set(cid for ids in splits.values() for cid in ids)
+    if supplied_ids != set(conv_ids):
+        raise ValueError("ConvECPE splits must cover exactly the feature pickle conversation IDs.")
     split_ids = {
         "train": [cid for cid in conv_ids if cid in set(splits["train"])],
         "valid": [cid for cid in conv_ids if cid in set(splits["dev"])],
@@ -488,18 +463,11 @@ def read_convecpe_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int],
             c2 = normalize_list(cause2_map.get(cid, []))
             c3 = normalize_list(cause3_map.get(cid, []))
 
-            n = min(
-                len(lines),
-                len(speakers),
-                len(emotions),
-                len(c1),
-                len(c2),
-                len(c3),
-                int(audio_len.get(cid, 0)),
-                int(video_len.get(cid, 0)),
-            )
-            if n <= 0:
-                continue
+            lengths = [len(lines), len(speakers), len(emotions), len(c1), len(c2),
+                       len(c3), int(audio_len.get(cid, 0)), int(video_len.get(cid, 0))]
+            if not lengths[0] or len(set(lengths)) != 1:
+                raise ValueError(f"ConvECPE {cid} has inconsistent utterance lengths: {lengths}")
+            n = lengths[0]
 
             lines = lines[:n]
             speakers = speakers[:n]
@@ -574,45 +542,16 @@ def _resolve_path(base_dir: str, path_like: str) -> str:
     return os.path.join(base_dir, path_like)
 
 
-def _resolve_feature_file(
-    dataset_root: str,
-    explicit_name: Any,
-    base_stem: str,
-) -> str:
-    candidates: List[str] = []
-    if explicit_name:
-        explicit_path = _resolve_path(dataset_root, str(explicit_name))
-        if os.path.exists(explicit_path):
-            candidates.append(explicit_path)
+def _resolve_feature_file(dataset_root: str, explicit_name: str) -> str:
+    path = _resolve_path(dataset_root, explicit_name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Feature file not found: {path}. See docs/DATA.md.")
+    return path
 
-    exact = os.path.join(dataset_root, f"{base_stem}.npy")
-    if os.path.exists(exact):
-        candidates.append(exact)
 
-    pattern = os.path.join(dataset_root, f"{base_stem}_*.npy")
-    for p in glob.glob(pattern):
-        if os.path.isfile(p):
-            candidates.append(p)
-
-    uniq: List[str] = []
-    seen = set()
-    for p in candidates:
-        rp = os.path.realpath(p)
-        if rp not in seen:
-            uniq.append(rp)
-            seen.add(rp)
-
-    if not uniq:
-        raise FileNotFoundError(
-            f"No feature file found for '{base_stem}' under {dataset_root}. "
-            f"Expected {base_stem}.npy or {base_stem}_<dim>.npy"
-        )
-
-    # Prefer explicit first; otherwise pick latest modified file.
-    if explicit_name and os.path.exists(_resolve_path(dataset_root, str(explicit_name))):
-        return os.path.realpath(_resolve_path(dataset_root, str(explicit_name)))
-    uniq.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return uniq[0]
+def validate_feature_dimension(name: str, actual: int, expected: int):
+    if int(actual) != int(expected):
+        raise ValueError(f"{name} dimension is {actual}; the configured paper setting requires {expected}.")
 
 
 def _normalize_feature_index_map(raw_map: Dict[Any, Any]) -> Dict[str, int]:
@@ -670,18 +609,16 @@ def read_mecad_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], np
     if not os.path.exists(mapping_path):
         raise FileNotFoundError(
             f"MECAD mapping file not found: {mapping_path}. "
-            f"Please run data/dataset/mecad/extract.py first."
+            f"See docs/DATA.md for the feature mapping format."
         )
 
     audio_path = _resolve_feature_file(
         dataset_root=dataset_root,
-        explicit_name=config.get("mecad_audio_feature_file", None),
-        base_stem="audio_embedding",
+        explicit_name=config.get("mecad_audio_feature_file", "audio_embedding_1024.npy"),
     )
     video_path = _resolve_feature_file(
         dataset_root=dataset_root,
-        explicit_name=config.get("mecad_video_feature_file", None),
-        base_stem="video_embedding",
+        explicit_name=config.get("mecad_video_feature_file", "video_embedding_1920.npy"),
     )
 
     audio_table = np.load(audio_path, mmap_mode="r")
@@ -692,8 +629,8 @@ def read_mecad_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], np
             f"audio={audio_table.shape}, video={video_table.shape}"
         )
 
-    config["audio_dim"] = int(audio_table.shape[1])
-    config["video_dim"] = int(video_table.shape[1])
+    validate_feature_dimension("MECAD audio", audio_table.shape[1], config["audio_dim"])
+    validate_feature_dimension("MECAD video", video_table.shape[1], config["video_dim"])
 
     raw_index_map = np.load(mapping_path, allow_pickle=True).item()
     if not isinstance(raw_index_map, dict):
@@ -704,8 +641,6 @@ def read_mecad_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], np
     audio_map: Dict[Tuple[str, int], np.ndarray] = {}
     video_map: Dict[Tuple[str, int], np.ndarray] = {}
 
-    zero_audio = np.zeros((int(audio_table.shape[1]),), dtype=np.float32)
-    zero_video = np.zeros((int(video_table.shape[1]),), dtype=np.float32)
     missing = 0
     missing_examples: List[str] = []
 
@@ -766,14 +701,12 @@ def read_mecad_dataset(config) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], np
                     audio_map[key] = np.asarray(audio_table[feat_idx]).reshape(-1).astype(np.float32, copy=False)
                     video_map[key] = np.asarray(video_table[feat_idx]).reshape(-1).astype(np.float32, copy=False)
                 else:
-                    audio_map[key] = zero_audio
-                    video_map[key] = zero_video
                     missing += 1
                     if len(missing_examples) < 20:
                         missing_examples.append(f"{split}|{conv_id}|{turn}|{video_name}")
 
     if missing > 0:
-        logging.warning(
+        raise ValueError(
             f"MECAD feature mapping misses {missing} utterances. "
             f"Examples: {missing_examples[:5]}"
         )
@@ -789,13 +722,17 @@ def ensure_token_cache(data_split, tokenizer):
             updated = True
     return updated
 
-def read_video(dataset_dir, video=True):
+def read_video(dataset_dir, video=True, expected_dim=None):
     if video:
         path = os.path.join(dataset_dir, 'video_embedding_4096.npy')
     else:
         path = os.path.join(dataset_dir, 'audio_embedding_6373.npy')
     map_path = os.path.join(dataset_dir, 'video_id_mapping.npy')
-    video_feature = np.load(path)
+    video_feature = np.load(path, mmap_mode="r")
+    if video_feature.ndim != 2:
+        raise ValueError(f"ECF feature table must be two-dimensional: {path}")
+    if expected_dim is not None:
+        validate_feature_dimension("ECF video" if video else "ECF audio", video_feature.shape[1], expected_dim)
     id_map = np.load(map_path, allow_pickle=True).item()
     get_num = lambda x: (int(x.split('utt')[0][3:]), int(x.split('utt')[1]))
     id_map = {get_num(w): video_feature[z] for w, z in id_map.items()}
@@ -814,7 +751,7 @@ def build_dict(data, prefer_identity: bool = False):
             if min_id == 0 and set(int(w) for w in labels) == set(range(max_id + 1)):
                 return {int(w): int(w) for w in labels}
     word2dict = {w: i for i, w in enumerate(wordcount.keys())}
-    return word2dict 
+    return word2dict
 
 def build_speaker_dict(data):
     wordlist = []
@@ -824,122 +761,74 @@ def build_speaker_dict(data):
     word2dict = {w: i for i, w in enumerate(wordcount.keys())}
     return word2dict
 
-def make_supervised_data_module(config, tokenizer: transformers.PreTrainedTokenizer) -> Dict:
-    """Make dataset and collator for supervised fine-tuning."""
-    config = sync_special_tokens(config, tokenizer)
-    dataset_name = str(getattr(config, "dataset_name", "ecf")).lower()
-    # Record neutral id in model label space using dataset convention.
-    config["neutral_id"] = int(resolve_neutral_id(config, model_label_space=True))
-    cache_name = f"{config.bert_path}_{dataset_name}.pkl".replace("/", "-")
-    path = os.path.join(config.preprocessed_dir, cache_name)
-    legacy_path = os.path.join(config.preprocessed_dir, '{}.pkl'.format(config.bert_path))
-    if dataset_name == "ecf" and not os.path.exists(path) and os.path.exists(legacy_path):
-        path = legacy_path
+def _token_cache_path(config, tokenizer, dataset_root):
+    """Invalidate preprocessing when annotations, features, or tokenizer settings change."""
+    files = []
+    for entry in sorted(os.scandir(dataset_root), key=lambda item: item.name):
+        if entry.is_file() and entry.name.endswith((".txt", ".json", ".pkl", ".npy")):
+            stat = entry.stat()
+            files.append((entry.name, stat.st_size, stat.st_mtime_ns))
+    settings = {
+        "version": 1,
+        "root": os.path.realpath(dataset_root),
+        "files": files,
+        "tokenizer": str(getattr(tokenizer, "name_or_path", config.bert_path)),
+        "tokenizer_class": type(tokenizer).__name__,
+        "vocab_size": len(tokenizer),
+        "tokenizer_settings": getattr(tokenizer, "init_kwargs", {}),
+        "special_tokens": [config.pad, config.unk, config.cls, config.sep],
+        "audio_dim": config.audio_dim,
+        "video_dim": config.video_dim,
+    }
+    key = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    os.makedirs(config.preprocessed_dir, exist_ok=True)
+    return os.path.join(config.preprocessed_dir, f"{config.dataset_name}_{key}.pkl")
 
+
+def make_supervised_data_module(config, tokenizer: transformers.PreTrainedTokenizer):
+    """Return the fixed train, validation and test loaders for a dataset."""
+    config = sync_special_tokens(config, tokenizer)
+    dataset_name = config.dataset_name.lower()
     dataset_root = get_dataset_root(config)
-    if not os.path.exists(path):
+    if dataset_name not in {"ecf", "convecpe", "mecad"}:
+        raise ValueError(f"Unsupported dataset: {dataset_name}")
+    path = _token_cache_path(config, tokenizer, dataset_root)
+    if os.path.isfile(path):
+        data = load_pickle(path)
+    else:
         if dataset_name == "convecpe":
             data, video_map, audio_map = read_convecpe_dataset(config)
-            for mode in ['train', 'valid', 'test']:
-                ensure_token_cache(data[mode], tokenizer)
-            data['video'] = video_map
-            data['audio'] = audio_map
-            data['label_dict'] = build_dict(data['train'], prefer_identity=True)
-            data['speaker_dict'] = build_speaker_dict(data['train'] + data['valid'] + data['test'])
         elif dataset_name == "mecad":
             data, video_map, audio_map = read_mecad_dataset(config)
-            for mode in ['train', 'valid', 'test']:
-                ensure_token_cache(data[mode], tokenizer)
-            data['video'] = video_map
-            data['audio'] = audio_map
-            data['label_dict'] = build_dict(data['train'])
-            data['speaker_dict'] = build_speaker_dict(data['train'] + data['valid'] + data['test'])
         else:
-            data = {}
-            for mode in ['train', 'valid', 'test']:
-                data[mode] = read_data(os.path.join(dataset_root, '{}.txt'.format(mode)))
-                ensure_token_cache(data[mode], tokenizer)
+            data = {mode: read_data(os.path.join(dataset_root, f"{mode}.txt"))
+                    for mode in ("train", "valid", "test")}
+            video_map = read_video(dataset_root, expected_dim=config.video_dim)
+            audio_map = read_video(dataset_root, video=False, expected_dim=config.audio_dim)
+        for mode in ("train", "valid", "test"):
+            if not data[mode]:
+                raise ValueError(f"{dataset_name} {mode} split is empty.")
+            ensure_token_cache(data[mode], tokenizer)
+        data["video"] = video_map
+        data["audio"] = audio_map
+        data["label_dict"] = build_dict(data["train"], prefer_identity=dataset_name == "convecpe")
+        data["speaker_dict"] = build_speaker_dict(data["train"] + data["valid"] + data["test"])
+        with open(path, "wb") as handle:
+            pkl.dump(data, handle, protocol=pkl.HIGHEST_PROTOCOL)
 
-            data['video'] = read_video(dataset_root)
-            data['audio'] = read_video(dataset_root, False)
-            data['label_dict'] = build_dict(data['train'])
-            data['speaker_dict'] = build_speaker_dict(data['train'] + data['valid'] + data['test'])
-
-        with open(path, 'wb') as f:
-            pkl.dump(data, f)
-    else:
-        with open(path, 'rb') as f:
-            data = pkl.load(f)
-        updated = False
-        for mode in ['train', 'valid', 'test']:
-            updated = ensure_token_cache(data[mode], tokenizer) or updated
-        if updated:
-            with open(path, 'wb') as f:
-                pkl.dump(data, f)
-
-    # ensure dims available when loading cached data
-    try:
-        if data.get('audio'):
-            sample = next(iter(data['audio'].values()))
-            if sample is not None:
-                config['audio_dim'] = int(np.asarray(sample).reshape(-1).shape[0])
-        if data.get('video'):
-            sample = next(iter(data['video'].values()))
-            if sample is not None:
-                config['video_dim'] = int(np.asarray(sample).reshape(-1).shape[0])
-    except Exception:
-        pass
-    config['label_dict'] = data['label_dict']
-    config['speaker_dict'] = data['speaker_dict']
-    # Recompute neutral id after label_dict is available (important for datasets
-    # without fixed convention, e.g., MECAD).
+    for modality in ("audio", "video"):
+        dimensions = {int(np.asarray(value).reshape(-1).shape[0]) for value in data[modality].values()}
+        if dimensions != {int(config[f"{modality}_dim"])}:
+            raise ValueError(f"{dataset_name} {modality} feature dimensions {dimensions} do not match configuration.")
+    config["label_dict"] = data["label_dict"]
+    config["speaker_dict"] = data["speaker_dict"]
     config["neutral_id"] = int(resolve_neutral_id(config, model_label_space=True))
     if dataset_name == "convecpe":
-        # Keep training labels as numeric ids, but expose readable names for reports.
-        config['emotion_id2label'] = CONVECPE_ID2LABEL
-    train_dataset = SupervisedDataset(data, 'train')
-    valid_dataset = SupervisedDataset(data, 'valid')
-    test_dataset = SupervisedDataset(data, 'test')
-    if config.model_name == 'bert':
-        data_collator = CollateFN(tokenizer=tokenizer, config=config, video_map=data['video'], audio_map=data['audio'])
-    elif config.model_name == 'lstm':
-        data_collator = CollateFNLSTM(tokenizer=tokenizer, word_dict=data['word_dict'])
-
-    num_workers = int(getattr(config, 'num_workers', 0))
-    pin_memory = bool(getattr(config, 'pin_memory', False))
-    if hasattr(config, 'device') and str(config.device).startswith('cuda'):
-        # Collate returns CUDA tensors; pin_memory only applies to CPU tensors.
-        pin_memory = False
-    persistent_workers = num_workers > 0
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        collate_fn=data_collator,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
-    )
-    valid_loader = DataLoader(
-        valid_dataset,
-        batch_size=config.batch_size,
-        shuffle=False,
-        collate_fn=data_collator,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
-    )
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=config.batch_size,
-        shuffle=False,
-        collate_fn=data_collator,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=persistent_workers,
-    )
-
-    return train_loader, valid_loader, test_loader, config
-    return dict(train_loader=train_loader, valid_loader=valid_loader, test_loader=test_loader, config=config)
-
+        config["emotion_id2label"] = CONVECPE_ID2LABEL
+    collator = CollateFN(tokenizer, config, data["video"], data["audio"])
+    loaders = [DataLoader(
+        SupervisedDataset(data, mode), batch_size=config.batch_size,
+        shuffle=mode == "train", collate_fn=collator,
+        num_workers=0, pin_memory=False,
+    ) for mode in ("train", "valid", "test")]
+    return *loaders, config

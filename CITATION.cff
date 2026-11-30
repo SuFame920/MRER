@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this implementation, please cite our paper."
+title: "MRER: Multi-relation multimodal interaction and emotion reconstruction for emotion-cause pair extraction in conversations"
+type: software
+authors:
+  - family-names: Zhao
+    given-names: Xiaofeng
+  - family-names: Chen
+    given-names: Kejia
+  - family-names: Wang
+    given-names: Zhenqing
+  - family-names: Lan
+    given-names: Jie
+repository-code: "https://github.com/SuFame920/MRER"
+license: Apache-2.0
+preferred-citation:
+  type: article
+  title: "MRER: Multi-relation multimodal interaction and emotion reconstruction for emotion-cause pair extraction in conversations"
+  authors:
+    - family-names: Zhao
+      given-names: Xiaofeng
+    - family-names: Chen
+      given-names: Kejia
+    - family-names: Wang
+      given-names: Zhenqing
+    - family-names: Lan
+      given-names: Jie
+  journal: "Applied Soft Computing"
+  year: 2026
+  doi: "10.1016/j.asoc.2026.116894"

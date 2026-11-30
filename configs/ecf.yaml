@@ -1,0 +1,33 @@
+# Architecture and training settings follow Sections 3 and 4.3 of the paper.
+# Defaults not specified in the paper are identified in docs/IMPLEMENTATION.md.
+dataset_name: ecf
+seed: 42
+data_dir: data
+bert_path: roberta-base
+batch_size: 4
+epoch_size: 20
+gradient_accumulation_steps: 1
+max_length: 30
+total_length: 512
+audio_dim: 6373
+video_dim: 4096
+bert_lr: 1.0e-6
+learning_rate: 1.0e-5
+weight_decay: 0.0
+adam_epsilon: 1.0e-8
+max_grad_norm: 1.0
+warmup_steps: 0
+dropout: 0.2
+emo_cau_hidden_dim: 384
+arise_n_heads: 8
+arise_num_layers: 2
+arise_ffn_mult: 2.0
+local_window: 2
+care_warm_epochs: 3
+care_bottleneck_dim: 192
+care_align_tau: 0.1
+care_diff_tau: 1.0
+care_jsd_softmax_temp: 1.0
+lambda_recon: 0.2
+lambda_align: 0.35
+num_workers: 0
