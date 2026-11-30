@@ -4,7 +4,7 @@
 
 The implementation follows the model and losses in Sections 3.2 to 3.6. The three relation encoders have independent parameters, RMSNorm, eight attention heads and element-wise max fusion. The appraiser uses a shared bottleneck MLP with LayerNorm and LeakyReLU. The reconstruction target is detached from the gradient graph.
 
-The pair score combines a scalar biaffine term and a linear projection of relative positions. Binary logits are `[0, s_ij]`; the final distribution receives one cross-entropy loss. Emotion and cause cross-entropies have unit weights. Cause aggregation uses a softmax over the selected causes' pair scores. Semantic substitution preserves the replaced cause's original aggregation weight. The distributional alignment score is negative Jensen?Shannon divergence divided by temperature.
+The pair score combines a scalar biaffine term and a linear projection of relative positions. Binary logits are `[0, s_ij]`; the final distribution receives one cross-entropy loss. Emotion and cause cross-entropies have unit weights. Cause aggregation uses a softmax over the selected causes' pair scores. Semantic substitution preserves the replaced cause's original aggregation weight. The distributional alignment score is negative Jensen-Shannon divergence divided by temperature.
 
 | Setting | ECF | ConvECPE | MECAD |
 | --- | --- | --- | --- |
